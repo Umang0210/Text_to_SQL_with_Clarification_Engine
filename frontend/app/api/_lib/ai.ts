@@ -2,8 +2,8 @@ import { GoogleGenAI } from "@google/genai";
 import type { Intent, SchemaTable } from "./types";
 
 const key = process.env.GEMINI_API_KEY;
-const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const aiTimeoutMs = Number(process.env.GEMINI_TIMEOUT_MS ?? 7000);
+const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const aiTimeoutMs = Math.max(10_000, Number(process.env.GEMINI_TIMEOUT_MS ?? 12_000));
 const aiRetries = Number(process.env.GEMINI_RETRIES ?? 1);
 const client = key ? new GoogleGenAI({ apiKey: key, httpOptions: { timeout: aiTimeoutMs } }) : null;
 
@@ -22,9 +22,10 @@ async function jsonPrompt(instruction: string, context: unknown, timeoutMs = aiT
         }),
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`Gemini request timed out after ${timeoutMs}ms.`)), timeoutMs)),
       ]);
-      const text = response.text;
+      const text = response.text?.trim();
       if (!text) throw new Error("Gemini returned an empty response.");
-      return JSON.parse(text) as Record<string, unknown>;
+      const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      return JSON.parse(cleaned) as Record<string, unknown>;
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown Gemini error";
       console.error("gemini_request_failed", {
@@ -33,7 +34,7 @@ async function jsonPrompt(instruction: string, context: unknown, timeoutMs = aiT
         durationMs: Date.now() - started,
         message,
       });
-      if (/timeout|timed out/i.test(message)) throw new AIUnavailableError(message);
+      if (/timeout|timed out|"code":400|"code":401|"code":403|"code":404/i.test(message)) throw new AIUnavailableError(message);
       if (attempt === aiRetries) throw new AIUnavailableError(error instanceof Error ? error.message : "Gemini request failed.");
       await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
     }
@@ -75,7 +76,7 @@ export async function explain(sql: string, rows: Record<string, unknown>[], data
   const result = await jsonPrompt(
     "Return JSON {explanation} with a concise explanation based only on the supplied SQL and rows. Never invent findings.",
     { sql, rows, dataset },
-    Math.min(aiTimeoutMs, 5000),
+    aiTimeoutMs,
     requestId,
   );
   return typeof result.explanation === "string" ? result.explanation : `Returned ${rows.length} row(s) from ${dataset}.`;

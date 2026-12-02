@@ -81,15 +81,27 @@ export function normalizeCaseInsensitiveTextComparisons(query: string, dataset: 
 
 function validateQuery(query: string, dataset: Awaited<ReturnType<typeof getDatasetByConnection>>) {
   const normalized = normalizeCaseInsensitiveTextComparisons(query.trim().replace(/;+\s*$/, ""), dataset as Dataset);
-  if (!/^select\b/i.test(normalized) || /\b(insert|update|delete|drop|alter|truncate|grant|revoke)\b/i.test(normalized)) throw new Error("Only read-only SELECT queries are allowed.");
+  if (!/^(?:select|with)\b/i.test(normalized) || /\b(insert|update|delete|drop|alter|truncate|grant|revoke|create|copy)\b/i.test(normalized)) {
+    throw new Error("Only read-only SELECT queries are allowed.");
+  }
   if (!dataset) throw new Error("Query does not reference the active dataset schema.");
-  const referencedTables = [...normalized.matchAll(/\b(?:from|join)\s+([a-zA-Z_][\w]*)/gi)].map((match) => match[1].toLowerCase());
+  const cteNames = new Set(
+    [...normalized.matchAll(/(?:\bwith|,)\s*"?([a-zA-Z_][\w]*)"?\s+as\s*\(/gi)].map((match) => match[1].toLowerCase()),
+  );
+  const referencedTables = [...normalized.matchAll(/\b(?:from|join)\s+"?([a-zA-Z_][\w]*)"?/gi)]
+    .map((match) => match[1].toLowerCase())
+    .filter((name) => !cteNames.has(name));
   const knownTables = new Set(dataset.tables.map((table) => table.table.toLowerCase()));
   if (referencedTables.some((table) => !knownTables.has(table))) throw new Error("Query references a table outside the active dataset schema.");
   return /\blimit\s+\d+\b/i.test(normalized) ? normalized : `${normalized} LIMIT 500`;
 }
 
-export async function processMessage(id: string, content: string, requestId = crypto.randomUUID()) {
+export async function processMessage(
+  id: string,
+  content: string,
+  requestId = crypto.randomUUID(),
+  options?: { skipIntentExtraction?: boolean },
+) {
   const started = Date.now();
   const deadline = started + queryDeadlineMs;
   const stage = (name: string) => console.info("query_stage", { requestId, stage: name, durationMs: Date.now() - started });
@@ -97,9 +109,17 @@ export async function processMessage(id: string, content: string, requestId = cr
   if (!conversation) return NextResponse.json({ detail: "Conversation not found." }, { status: 404 });
   const dataset = await runStage("dataset lookup", () => getDatasetByConnection(conversation.connection_id), deadline);
   if (!dataset) return NextResponse.json({ detail: "Dataset not found." }, { status: 404 });
-  const intent = { ...(await runStage("intent generation", () => understandIntent(content, dataset.tables, conversation.intent, requestId), deadline)), request: content };
+  const hasResolvedIntent =
+    options?.skipIntentExtraction &&
+    conversation.intent &&
+    (!Array.isArray(conversation.intent.missing_information) || conversation.intent.missing_information.length === 0);
+  const intent = hasResolvedIntent
+    ? { ...conversation.intent, request: content }
+    : { ...(await runStage("intent generation", () => understandIntent(content, dataset.tables, conversation.intent, requestId), deadline)), request: content };
   stage("intent");
-  await runStage("conversation persistence", () => saveConversation(id, conversation.connection_id, intent), deadline);
+  if (!hasResolvedIntent) {
+    await runStage("conversation persistence", () => saveConversation(id, conversation.connection_id, intent), deadline);
+  }
   const missing = Array.isArray(intent.missing_information) ? intent.missing_information : [];
   if (missing.length) return NextResponse.json({ status: "clarification_required", conversation_id: id, message: "I found a specific ambiguity that changes the result.", questions: await runStage("clarification generation", () => clarify(intent, dataset.tables, requestId), deadline), dataset_name: dataset.name });
   const generated = await runStage("SQL generation", () => generateSql(intent, dataset.tables, requestId), deadline);

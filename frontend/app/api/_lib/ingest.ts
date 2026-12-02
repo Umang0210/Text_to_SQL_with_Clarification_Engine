@@ -34,13 +34,20 @@ function normalizeRows(rows: Record<string, unknown>[], headers?: unknown[]) {
   };
 }
 
+const ISO_OR_DATE_PATTERN = /^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{2,4})$/i;
+
+function isLikelyDateString(value: string): boolean {
+  const trimmed = value.trim();
+  return ISO_OR_DATE_PATTERN.test(trimmed) && !Number.isNaN(Date.parse(trimmed));
+}
+
 function inferType(values: unknown[]) {
   const present = values.filter((value) => value !== null && value !== undefined && value !== "");
   if (!present.length) return "text";
   if (present.every((value) => typeof value === "boolean")) return "boolean";
   if (present.every((value) => typeof value === "number" && Number.isInteger(value))) return "bigint";
-  if (present.every((value) => typeof value === "number" || (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value)))) return "numeric";
-  if (present.every((value) => value instanceof Date || (typeof value === "string" && !Number.isNaN(Date.parse(value))))) return "timestamptz";
+  if (present.every((value) => typeof value === "number" || (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value.trim())))) return "numeric";
+  if (present.every((value) => value instanceof Date || (typeof value === "string" && isLikelyDateString(value)))) return "timestamptz";
   return "text";
 }
 
@@ -54,8 +61,12 @@ function rowsFromBuffer(filename: string, buffer: Buffer) {
   const extension = filename.slice(filename.lastIndexOf(".")).toLowerCase();
   if (extension === ".json") {
     const parsed = JSON.parse(buffer.toString("utf8"));
-    const rows = Array.isArray(parsed) ? parsed : Object.values(parsed).find(Array.isArray);
-    if (!Array.isArray(rows) || !rows.every((row) => row && typeof row === "object")) throw new Error("JSON must contain an array of objects.");
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object"
+        ? (Object.values(parsed).find(Array.isArray) ?? [parsed])
+        : null;
+    if (!Array.isArray(rows) || !rows.every((row) => row && typeof row === "object")) throw new Error("JSON must contain an object or an array of objects.");
     return [{ name: filename.replace(/\.[^.]+$/, ""), rows }];
   }
   if ([".db", ".sqlite", ".sqlite3"].includes(extension)) return sqliteRows(buffer);
@@ -80,10 +91,11 @@ async function sqliteRows(buffer: Buffer) {
   const SQL = await initSqlJs({ locateFile: (file) => path.join(process.cwd(), "node_modules", "sql.js", "dist", file) });
   const database = new SQL.Database(buffer);
   try {
-    return database.exec("SELECT name FROM sqlite_master WHERE type='table'").flatMap((result) =>
+    return database.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").flatMap((result) =>
       (result.values as unknown[][]).map(([name]) => {
         const table = String(name);
         const data = database.exec(`SELECT * FROM ${quotedIdentifier(table)}`)[0];
+        if (!data) return { name: table, rows: [] };
         return { name: table, rows: data.values.map((row) => Object.fromEntries(data.columns.map((column, index) => [column, row[index]]))) };
       }),
     );
@@ -95,7 +107,7 @@ async function sqliteRows(buffer: Buffer) {
 export async function ingest(filename: string, buffer: Buffer): Promise<Dataset> {
   const extension = filename.slice(filename.lastIndexOf(".")).toLowerCase();
   if (!allowed.has(extension)) throw new Error("Supported formats are CSV, Excel, JSON and SQLite.");
-  if (buffer.byteLength > maxBytes) throw new Error("Files must be 50 MB or smaller.");
+  if (buffer.byteLength > maxBytes) throw new Error("Files must be 4 MB or smaller.");
   const datasetId = crypto.randomUUID();
   const connectionId = crypto.randomUUID();
   const sources = await rowsFromBuffer(filename, buffer);
@@ -105,6 +117,7 @@ export async function ingest(filename: string, buffer: Buffer): Promise<Dataset>
     const preview: Record<string, unknown>[] = [];
     const keys: Record<string, string[]> = {};
     const usedPhysicalNames = new Set<string>();
+    let duplicateRows = 0;
     for (const source of sources) {
       if (!source.rows.length) continue;
       const normalized = normalizeRows(source.rows);
@@ -115,10 +128,11 @@ export async function ingest(filename: string, buffer: Buffer): Promise<Dataset>
       let suffix = 2;
       while (usedPhysicalNames.has(physical)) physical = `${basePhysical}_${suffix++}`;
       usedPhysicalNames.add(physical);
-      const definitions = columns.map((column) => `${quotedIdentifier(column)} ${inferType(normalized.rows.map((row) => row[column]))}`).join(", ");
+      const columnTypes = columns.map((column) => inferType(normalized.rows.map((row) => row[column])));
+      const definitions = columns.map((column, index) => `${quotedIdentifier(column)} ${columnTypes[index]}`).join(", ");
       try {
         await transaction.unsafe(`CREATE TABLE ${quotedIdentifier(physical)} (${definitions})`);
-        const batchSize = 250;
+        const batchSize = Math.max(1, Math.min(250, Math.floor(60_000 / columns.length)));
         for (let offset = 0; offset < normalized.rows.length; offset += batchSize) {
           const batch = normalized.rows.slice(offset, offset + batchSize);
           const values = batch.flatMap((row) => columns.map((column) => parameterValue(row[column])));
@@ -132,13 +146,24 @@ export async function ingest(filename: string, buffer: Buffer): Promise<Dataset>
         throw new Error(`Could not import sheet "${source.name}" into PostgreSQL${details.code ? ` (${details.code})` : ""}: ${details.detail}`);
       }
       const count = normalized.rows.length;
-      const candidates = columns.filter((column) => new Set(normalized.rows.map((row) => row[column])).size === count);
-      tables.push({ table: physical, source_name: source.name, columns: columns.map((name, index) => ({ name, display_name: normalized.displayNames[index], type: inferType(normalized.rows.map((row) => row[name])) })), row_count: count });
+      const distinctRows = new Set(normalized.rows.map((row) => JSON.stringify(columns.map((column) => row[column]))));
+      duplicateRows += Math.max(0, count - distinctRows.size);
+      const candidates = columns.filter((column) => {
+        const seen = new Set<unknown>();
+        for (const row of normalized.rows) {
+          const val = row[column];
+          if (val === null || val === undefined || val === "") return false;
+          if (seen.has(val)) return false;
+          seen.add(val);
+        }
+        return seen.size === count;
+      });
+      tables.push({ table: physical, source_name: source.name, columns: columns.map((name, index) => ({ name, display_name: normalized.displayNames[index], type: columnTypes[index] })), row_count: count });
       keys[physical] = candidates;
       preview.push(...normalized.rows.slice(0, 100));
     }
     if (!tables.length) throw new Error("The dataset contains no rows with usable columns.");
-    const dataset = { id: datasetId, connection_id: connectionId, name: filename.replace(/\.[^.]+$/, ""), filename, size_bytes: buffer.byteLength, uploaded_at: new Date().toISOString(), tables, preview: preview.slice(0, 100), duplicate_rows: 0, potential_primary_keys: keys, total_rows: tables.reduce((total, table) => total + table.row_count, 0) };
+    const dataset = { id: datasetId, connection_id: connectionId, name: filename.replace(/\.[^.]+$/, ""), filename, size_bytes: buffer.byteLength, uploaded_at: new Date().toISOString(), tables, preview: preview.slice(0, 100), duplicate_rows: duplicateRows, potential_primary_keys: keys, total_rows: tables.reduce((total, table) => total + table.row_count, 0) };
     await transaction`
       INSERT INTO querymind_datasets (id, connection_id, name, filename, size_bytes, metadata, table_names)
       VALUES (${dataset.id}, ${dataset.connection_id}, ${dataset.name}, ${dataset.filename}, ${dataset.size_bytes}, ${sql.json(JSON.parse(JSON.stringify(dataset)))}, ${tables.map((table) => table.table)})

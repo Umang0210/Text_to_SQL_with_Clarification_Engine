@@ -1,6 +1,3 @@
-import csv
-import io
-import math
 from datetime import datetime, timezone
 import logging
 import time
@@ -8,9 +5,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
 
 from .clarification import apply_answers, questions_for
 from .config import settings
@@ -188,3 +184,29 @@ def validate_endpoint(connection_id: str, sql: str) -> ValidationResponse:
 @app.get("/queries/history")
 def query_history() -> list[dict[str, Any]]:
     return [record.__dict__ for record in reversed(store.queries)]
+
+
+@app.get("/dashboard")
+def dashboard_metrics() -> dict[str, Any]:
+    datasets = list(store.datasets.values())
+    tables = sum(len(dataset.metadata.get("tables", [])) for dataset in datasets)
+    records = sum(sum(table.get("row_count", 0) for table in dataset.metadata.get("tables", [])) for dataset in datasets)
+    avg_size = round(sum(dataset.size_bytes for dataset in datasets) / len(datasets)) if datasets else 0
+    total_queries = len(store.queries)
+    successful = sum(1 for query in store.queries if query.status == "success")
+    failed = total_queries - successful
+    activity_map: dict[str, int] = {}
+    for query in store.queries:
+        day = query.created_at.date().isoformat()
+        activity_map[day] = activity_map.get(day, 0) + 1
+    return {
+        "datasets": len(datasets),
+        "tables": tables,
+        "records": records,
+        "totalRecords": records,
+        "averageDatasetSize": avg_size,
+        "queries": total_queries,
+        "successfulQueries": successful,
+        "failedQueries": failed,
+        "queryActivity": [{"date": day, "count": count} for day, count in sorted(activity_map.items())],
+    }

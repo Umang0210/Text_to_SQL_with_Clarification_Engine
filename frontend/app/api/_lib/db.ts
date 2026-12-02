@@ -305,6 +305,9 @@ export async function ensureDatabase() {
         await transaction`ALTER TABLE querymind_datasets ADD COLUMN IF NOT EXISTS table_names text[]`;
         await transaction`ALTER TABLE querymind_conversations ADD COLUMN IF NOT EXISTS intent jsonb`;
         await transaction`ALTER TABLE querymind_queries ADD COLUMN IF NOT EXISTS status text`;
+        await transaction`CREATE INDEX IF NOT EXISTS idx_qm_datasets_connection_id ON querymind_datasets (connection_id)`;
+        await transaction`CREATE INDEX IF NOT EXISTS idx_qm_datasets_uploaded_at ON querymind_datasets (uploaded_at DESC)`;
+        await transaction`CREATE INDEX IF NOT EXISTS idx_qm_queries_created_at ON querymind_queries (created_at DESC)`;
       });
     })().catch((error) => {
       databaseReady = null;
@@ -348,7 +351,9 @@ export async function datasetPreview(
   const dataset = await getDataset(id);
   if (!dataset) return null;
   const selected = datasetTable(dataset, table ?? dataset.tables[0]?.table);
-  const offset = (page - 1) * pageSize;
+  const safePage = Math.max(1, page);
+  const safePageSize = Math.max(1, Math.min(pageSize, 100_000));
+  const offset = (safePage - 1) * safePageSize;
   const searchValue = `%${search}%`;
   const searchCondition = sql.unsafe(
     selected.columns.map((column) => `CAST(${quotedIdentifier(column.name)} AS text) ILIKE $1`).join(" OR "),
@@ -357,24 +362,29 @@ export async function datasetPreview(
   const searchTerms = search ? sql`WHERE ${searchCondition}` : sql``;
   const sortColumn = selected.columns.some((column) => column.name === sort) ? sort : selected.columns[0]?.name;
   const order = direction === "desc" ? sql`DESC` : sql`ASC`;
-  const rows = await sql`
-    SELECT * FROM ${sql.unsafe(quotedIdentifier(selected.table))}
+  const tableIdent = sql.unsafe(quotedIdentifier(selected.table));
+  const rowsQuery = sql`
+    SELECT * FROM ${tableIdent}
     ${searchTerms}
     ORDER BY ${sql.unsafe(quotedIdentifier(sortColumn ?? "id"))} ${order}
-    LIMIT ${pageSize} OFFSET ${offset}
+    LIMIT ${safePageSize} OFFSET ${offset}
   `;
-  const [count] = await sql`
-    SELECT COUNT(*)::int AS count FROM ${sql.unsafe(quotedIdentifier(selected.table))} ${searchTerms}
-  `;
+  const [rows, countRows] = await Promise.all([
+    rowsQuery,
+    search
+      ? sql`SELECT COUNT(*)::int AS count FROM ${tableIdent} ${searchTerms}`
+      : Promise.resolve([{ count: selected.row_count }]),
+  ]);
+  const totalRows = Number((countRows as Record<string, unknown>[])[0]?.count ?? 0);
   return {
     dataset,
     table: selected,
     columns: selected.columns,
     rows,
-    page,
-    page_size: pageSize,
-    total_rows: Number(count?.count ?? 0),
-    total_pages: Math.ceil(Number(count?.count ?? 0) / pageSize),
+    page: safePage,
+    page_size: safePageSize,
+    total_rows: totalRows,
+    total_pages: Math.max(1, Math.ceil(totalRows / safePageSize)),
   };
 }
 
@@ -391,24 +401,30 @@ export async function datasetInsights(id: string, tableNameValue?: string) {
   const dataset = await getDataset(id);
   if (!dataset) return null;
   const selected = datasetTable(dataset, tableNameValue ?? dataset.tables[0]?.table);
-  const columns = await Promise.all(
-    selected.columns.map(async (column) => {
-      const identifier = sql.unsafe(quotedIdentifier(column.name));
-      const [stats] = await sql`
-        SELECT COUNT(*)::int AS total_values,
-          COUNT(*) FILTER (WHERE ${identifier} IS NULL)::int AS null_count,
-          COUNT(DISTINCT ${identifier})::int AS unique_values
-        FROM ${sql.unsafe(quotedIdentifier(selected.table))}
-      `;
-      return {
-        name: column.name,
-        type: column.type,
-        total_values: stats?.total_values ?? 0,
-        null_count: stats?.null_count ?? 0,
-        unique_values: stats?.unique_values ?? 0,
-      };
+  if (!selected.columns.length) {
+    return { dataset, table: selected, total_rows: selected.row_count, columns: [] };
+  }
+  const selectParts = [
+    "COUNT(*)::int AS total_values",
+    ...selected.columns.flatMap((column, index) => {
+      const ident = quotedIdentifier(column.name);
+      return [
+        `COUNT(*) FILTER (WHERE ${ident} IS NULL)::int AS "c${index}_null"`,
+        `COUNT(DISTINCT ${ident})::int AS "c${index}_uniq"`,
+      ];
     }),
+  ];
+  const [stats] = await sql.unsafe(
+    `SELECT ${selectParts.join(", ")} FROM ${quotedIdentifier(selected.table)}`,
   );
+  const totalValues = Number(stats?.total_values ?? 0);
+  const columns = selected.columns.map((column, index) => ({
+    name: column.name,
+    type: column.type,
+    total_values: totalValues,
+    null_count: Number(stats?.[`c${index}_null`] ?? 0),
+    unique_values: Number(stats?.[`c${index}_uniq`] ?? 0),
+  }));
   return { dataset, table: selected, total_rows: selected.row_count, columns };
 }
 

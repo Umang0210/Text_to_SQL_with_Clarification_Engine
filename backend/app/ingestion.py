@@ -71,8 +71,8 @@ def _rows_from_workbook(path: Path, selected_sheets: list[str] | None) -> list[t
 def _inspect_existing(path: Path) -> tuple[list[tuple[str, list[dict[str, Any]]]], sqlite3.Connection]:
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
-    tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-    return [(table, [dict(row) for row in connection.execute(f'SELECT * FROM "{table}" LIMIT 100')]) for table in tables], connection
+    tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    return [(table, [dict(row) for row in connection.execute(f'SELECT * FROM "{table}"')]) for table in tables], connection
 
 
 def ingest_file(filename: str, content: bytes, selected_sheets: list[str] | None = None) -> dict[str, Any]:
